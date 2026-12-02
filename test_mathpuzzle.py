@@ -11,6 +11,29 @@ import mathpuzzle
 
 
 class MathPuzzleTests(unittest.TestCase):
+    def test_value_distribution_is_balanced(self):
+        # 加减法结构天然偏好小数；这条测试防止 1、2 再次扎堆。
+        cases = (
+            (50, 0.045),
+            (100, 0.03),
+        )
+        for top, max_small in cases:
+            counts = {}
+            with patch('mathpuzzle.random.Random', return_value=random.Random(2026)):
+                for _ in range(80):
+                    puzzle = mathpuzzle.build_puzzle(top)
+                    for number in puzzle['numbers']:
+                        answer = number['answer']
+                        counts[answer] = counts.get(answer, 0) + 1
+            total = sum(counts.values())
+            with self.subTest(top=top):
+                self.assertEqual(len(counts), top)
+                self.assertLessEqual(counts.get(1, 0) / total, max_small)
+                self.assertLessEqual(counts.get(2, 0) / total, max_small)
+                low_share = sum(counts.get(v, 0) for v in range(1, top // 5 + 1)) / total
+                self.assertLessEqual(low_share, 0.26)
+                self.assertGreaterEqual(low_share, 0.12)
+
     def test_generated_puzzles_have_exactly_one_solution(self):
         for top in (50, 100):
             for seed in range(10):
