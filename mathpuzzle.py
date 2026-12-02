@@ -4,9 +4,10 @@
 相邻算式共享数字格。每道算式形如 a + b = c（或 a - b = c），
 所有数字都落在 1~top 之间（默认 50 以内加减法）。
 
-生成流程：先随机确定每道算式的运算符，再用带回溯的链式搜索
-为所有数字格赋值（保证每条算式都成立），挖空后补足提示，保证
-所有空格都能由已知数字逐步推导，得到有且仅有一个解的谜题。
+生成流程：先随机确定每道算式的运算符，并让多数交叉格统一归入
+小值区或大值区（加减法天然是“两个小数→一个大数”），再用带回溯的
+链式搜索为所有数字格赋值（保证每条算式都成立），挖空后补足提示，
+保证所有空格都能由已知数字逐步推导，得到有且仅有一个解的谜题。
 """
 import random
 
@@ -31,6 +32,83 @@ def _number_cells(direction, row, col):
     if direction == "h":
         return (row, col), (row, col + 2), (row, col + 4)
     return (row, col), (row + 2, col), (row + 4, col)
+
+
+# 每个数字格出现在哪些算式中，记录 (算式下标, 角色)。
+_ROLES = {}
+for _index, (_direction, _row, _col) in enumerate(ANCHORS):
+    for _role, _cell in zip(("a", "b", "c"), _number_cells(_direction, _row, _col)):
+        _ROLES.setdefault(_cell, []).append((_index, _role))
+_SHARED_CELLS = tuple(cell for cell, roles in _ROLES.items() if len(roles) > 1)
+
+
+def _build_ops(rng, max_free=9):
+    """随机生成运算符，使多数交叉格统一落在小值区或大值区。
+
+    记 x=1 表示“+”。角色 a 在大值区的要求是 not x，角色 c 是 x，
+    角色 b 永远在小值区，因此每个交叉格都给出一个关于运算符的奇偶
+    约束。用带奇偶的并查集求出一组一致赋值，再随机放开一部分交叉格，
+    保留运算符组合的多样性。
+    """
+    const = len(ANCHORS)
+    parent = list(range(const + 1))
+    parity = [0] * (const + 1)  # 与父节点之间“取值是否相反”
+
+    def find(node):
+        if parent[node] != node:
+            root, diff = find(parent[node])
+            parity[node] ^= diff
+            parent[node] = root
+        return parent[node], parity[node]
+
+    def union(a, b, diff):
+        root_a, pa = find(a)
+        root_b, pb = find(b)
+        if root_a == root_b:
+            return
+        parent[root_a] = root_b
+        parity[root_a] = pa ^ pb ^ diff
+
+    free = set(rng.sample(_SHARED_CELLS, rng.randint(0, max_free)))
+    for cell, roles in _ROLES.items():
+        if cell in free or len(roles) < 2:
+            continue
+        # 角色的大值表达式为 x XOR e：a 的 e=1，c 的 e=0。
+        expressions = [(index, 1 if role == "a" else 0) for index, role in roles if role != "b"]
+        if len(expressions) < len(roles):
+            # 有 b 角色时，其它角色必须落在小值区：x XOR e = 0。
+            for index, e in expressions:
+                union(index, const, e)
+        elif expressions:
+            index, e = expressions[0]
+            for other_index, other_e in expressions[1:]:
+                union(index, other_index, e ^ other_e)
+
+    values, root_values = {}, {}
+    const_root, _ = find(const)
+    for index in range(len(ANCHORS)):
+        root, diff = find(index)
+        if root not in root_values:
+            root_values[root] = 0 if root == const_root else rng.randint(0, 1)
+        values[index] = root_values[root] ^ diff
+    return ["+" if values[index] else "-" for index in range(len(ANCHORS))]
+
+
+def _classes(ops):
+    """每个格子应落在的小/大值区；交叉格归属冲突时返回 None。"""
+    classes = {}
+    for cell, roles in _ROLES.items():
+        highs = set()
+        for index, role in roles:
+            plus = ops[index] == "+"
+            if role == "b":
+                highs.add(False)
+            elif role == "a":
+                highs.add(not plus)
+            else:
+                highs.add(plus)
+        classes[cell] = highs.pop() if len(highs) == 1 else None
+    return classes
 
 
 def _options(op, fixed, top):
@@ -88,7 +166,7 @@ def _order(anchors, rng):
     return order
 
 
-def _solve(order, ops, top, rng):
+def _solve(order, ops, top, rng, classes=None, low_max=None, max_steps=100_000):
     """链式回溯求解：给所有数字格赋值，使每道算式都成立。"""
     values, steps = {}, 0
 
@@ -104,11 +182,24 @@ def _solve(order, ops, top, rng):
                 fixed[name] = values[cell]
                 fixed_cells.add(cell)
         options = _options(ops[equation["index"]], fixed, top)
+        if classes is not None:
+            options = [
+                option
+                for option in options
+                if all(
+                    classes[cell] is None
+                    or (low_max < value <= top if classes[cell] else value <= low_max)
+                    for role, cell, value in zip(
+                        ("a", "b", "c"), (a_cell, b_cell, c_cell), option
+                    )
+                    if role not in fixed
+                )
+            ]
         rng.shuffle(options)
         for a, b, c in options:
             values[a_cell], values[b_cell], values[c_cell] = a, b, c
             steps += 1
-            if steps > 100_000:
+            if steps > max_steps:
                 return False
             if assign(position + 1):
                 return True
@@ -126,14 +217,23 @@ def build_puzzle(top=50):
         top = 50
     rng = random.Random()
     order = _order(ANCHORS, rng)
-    ops = None
+    # 每道算式天然“两个小数、一个大数”，小值区占 4/5 时整体均值最接近均匀。
+    low_max = top * 4 // 5
+    ops = values = None
     for _ in range(80):
-        ops = [rng.choice("+-") for _ in ANCHORS]
-        values = _solve(order, ops, top, rng)
+        ops = _build_ops(rng)
+        values = _solve(order, ops, top, rng, _classes(ops), low_max, max_steps=20_000)
         if values is not None:
             break
-    else:
-        raise RuntimeError("无法生成有效谜题")
+    if values is None:
+        # 范围约束下极端失败时回退到无约束逻辑，保证一定能出题。
+        for _ in range(80):
+            ops = [rng.choice("+-") for _ in ANCHORS]
+            values = _solve(order, ops, top, rng)
+            if values is not None:
+                break
+        else:
+            raise RuntimeError("无法生成有效谜题")
 
     # 挖空：先保证每道算式至少露出一个数字，再随机多露出一些
     revealed = set()
